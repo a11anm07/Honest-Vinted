@@ -446,6 +446,50 @@ static void TestTotalLabelOnlyForRewrittenAmounts(void) {
     CHECK(!Total(@"£7.70"), "no incl, nothing to change");
 }
 
+static void TestPriceOnlyOnPricingOnlyHomepageCard(void) {
+    HVRewriter *rw = [HVRewriter shared];
+    [rw clearShippingCache];
+    // Real homepage listing shape: pricing object only, no top-level price / total_item_price.
+    NSString *json = [NSString stringWithFormat:
+        @"{\"items\":[{\"id\":\"1501\",\"description\":null,\"content_source\":\"query_recommended_items\","
+         "\"item_box\":{\"first_line\":\"Polo\"},"
+         "\"pricing\":{\"order_price\":%@,\"original_asking_price\":%@,\"buyer_protection\":%@,"
+         "\"shipping\":{\"final_price\":%@,\"options\":{}},\"total_price\":%@,\"missing_data\":false}}]}",
+        Money(@"7"), Money(@"7"), Fee(@"1.05"), Money(@"1.80"), Money(@"8.05")];
+
+    rw.mode = HVRewriteModePriceOnly;
+    rw.keepItemPrice = YES;
+    NSMutableDictionary *root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw rewriteJSONObject:root] == 1, "price-only rewrites pricing-only homepage card");
+    NSDictionary *p = root[@"items"][0][@"pricing"];
+    CHECK([Amount(p[@"total_price"]) isEqualToString:@"9.85"], "price-only homepage total_price = %s",
+          Amount(p[@"total_price"]).UTF8String);
+    CHECK([Amount(p[@"order_price"]) isEqualToString:@"7"], "keepItemPrice keeps order_price");
+    CHECK([Amount(p[@"buyer_protection"][@"final_price"]) isEqualToString:@"1.05"], "price-only keeps fees");
+
+    rw.keepItemPrice = NO;
+    root = [rw mutableJSONFromData:[json dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw rewriteJSONObject:root] == 1, "price-only total-everywhere rewrites homepage card");
+    p = root[@"items"][0][@"pricing"];
+    CHECK([Amount(p[@"total_price"]) isEqualToString:@"9.85"], "price-only total-everywhere total_price");
+    CHECK([Amount(p[@"order_price"]) isEqualToString:@"9.85"], "price-only total-everywhere order_price");
+    CHECK([Amount(p[@"original_asking_price"]) isEqualToString:@"7"], "price-only leaves original_asking_price");
+
+    // No writable field when keepItemPrice is YES and total_price is absent: must not falsely report rewritten.
+    NSString *noTotal = [NSString stringWithFormat:
+        @"{\"items\":[{\"id\":\"1502\",\"item_box\":{\"first_line\":\"x\"},"
+         "\"pricing\":{\"order_price\":%@,\"buyer_protection\":%@,\"shipping\":{\"final_price\":%@}}}]}",
+        Money(@"5"), Fee(@"0.95"), Money(@"1.75")];
+    rw.keepItemPrice = YES;
+    NSUInteger before = [[rw statsSnapshot][@"listingsRewritten"] unsignedIntegerValue];
+    root = [rw mutableJSONFromData:[noTotal dataUsingEncoding:NSUTF8StringEncoding]];
+    CHECK([rw rewriteJSONObject:root] == 0, "unwritten card returns 0");
+    CHECK([[rw statsSnapshot][@"listingsRewritten"] unsignedIntegerValue] == before, "unwritten card does not bump stats");
+
+    rw.mode = HVRewriteModeMinimal;
+    rw.keepItemPrice = NO;
+}
+
 int main(void) {
     @autoreleasepool {
         [HVRewriter shared].keepItemPrice = NO;   // most tests check the total-everywhere layout
@@ -469,6 +513,7 @@ int main(void) {
         TestKeepItemPrice();
         TestInclText();
         TestTotalLabelOnlyForRewrittenAmounts();
+        TestPriceOnlyOnPricingOnlyHomepageCard();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

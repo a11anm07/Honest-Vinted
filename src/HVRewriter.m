@@ -139,11 +139,13 @@ static NSString *HVFormat(NSDecimalNumber *n) {
     return [r descriptionWithLocale:HVPosixLocale()];
 }
 
-/// Sets money[@"amount"] when `money` is a mutable dictionary.
-static void HVSetAmount(id money, NSString *amount) {
+/// Sets money[@"amount"] when `money` is a mutable dictionary. Returns YES if written.
+static BOOL HVSetAmount(id money, NSString *amount) {
     if ([money isKindOfClass:[NSMutableDictionary class]] && ((NSDictionary *)money)[@"amount"] != nil) {
         ((NSMutableDictionary *)money)[@"amount"] = amount;
+        return YES;
     }
+    return NO;
 }
 
 /// Zeroes a fee object (StandardFee / ShippingFeeV3 / ShippingOptionV3) so that
@@ -189,7 +191,8 @@ static BOOL HVLooksLikeListing(NSDictionary *d) {
                     (HVIsDict(pricing) && (HVHasAmount(HVGet(((NSDictionary *)pricing), @"order_price")) ||
                                            HVHasAmount(HVGet(((NSDictionary *)pricing), @"total_price"))));
     if (!hasMoney) return NO;
-    if (d[@"description"] != nil) return NO;   // item details page, never a card
+    id desc = d[@"description"];
+    if (desc != nil && desc != [NSNull null]) return NO;   // item details page, never a card
     // Listing cards always carry one of these; item details / checkout do not.
     return HVGet(d, @"item_box") != nil || HVGet(d, @"content_source") != nil;
 }
@@ -621,17 +624,21 @@ static NSUInteger HVDropPromoted(id node, NSUInteger depth) {
     //    pricing.total_price.
     HVRewriteMode mode = self.mode;
     BOOL keep = self.keepItemPrice;
-    if (!keep) HVSetAmount(d[@"price"], amount);
-    HVSetAmount(HVGet(d, @"total_item_price"), amount);
+    BOOL wrote = NO;
+    if (!keep && HVSetAmount(d[@"price"], amount)) wrote = YES;
+    if (HVSetAmount(HVGet(d, @"total_item_price"), amount)) wrote = YES;
     NSMutableDictionary *p = [pricingObj isKindOfClass:[NSMutableDictionary class]] ? pricingObj : nil;
-    if (p && mode != HVRewriteModePriceOnly) {
+    if (p && (mode != HVRewriteModePriceOnly || !wrote)) {
         if (!keep) {
-            HVSetAmount(HVGet(p, @"order_price"), amount);
-            HVSetAmount(HVGet(p, @"offer_price"), amount);
-            HVSetAmount(HVGet(p, @"original_asking_price"), amount);
+            if (HVSetAmount(HVGet(p, @"order_price"), amount)) wrote = YES;
+            if (mode != HVRewriteModePriceOnly) {
+                if (HVSetAmount(HVGet(p, @"offer_price"), amount)) wrote = YES;
+                if (HVSetAmount(HVGet(p, @"original_asking_price"), amount)) wrote = YES;
+            }
         }
-        HVSetAmount(HVGet(p, @"total_price"), amount);
+        if (HVSetAmount(HVGet(p, @"total_price"), amount)) wrote = YES;
     }
+    if (!wrote) return NO;
     if (mode == HVRewriteModeFull) {
         // Zero the separate fees so nothing can be counted twice.
         HVSetAmount(HVGet(d, @"service_fee"), @"0.00");

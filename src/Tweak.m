@@ -73,7 +73,7 @@ static BOOL HVPathLooksRelevant(NSString *path) {
     dispatch_once(&once, ^{
         skip = @[@".jpg", @".jpeg", @".png", @".webp", @".gif", @".mp4", @"/photos", @"/upload",
                  @"/conversations", @"/msg_threads", @"/transactions", @"/checkout", @"/purchases",
-                 @"/payments", @"/wallet", @"/oauth", @"/token", @"/escrow"];
+                 @"/payments", @"/wallet", @"/oauth", @"/token", @"/escrow", @"/svc-navigation"];
         want = @[@"catalog", @"homepage", @"feed", @"items", @"wardrobe", @"favourite",
                  @"promoted_closets", @"closet", @"search", @"vertical", @"block", @"recommend"];
     });
@@ -98,8 +98,25 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
 
 #pragma mark - Protocol
 
+@interface HVLookupBatch : NSObject
+@property (atomic, assign) BOOL cancelled;
+@end
+@implementation HVLookupBatch
+@end
+
+@interface HVQueuedLookup : NSObject
+@property (nonatomic, copy) NSString *itemId;
+@property (nonatomic, strong) NSDictionary *item;
+@property (atomic, strong) NSURLRequest *original;
+@property (nonatomic, strong) NSMutableArray<HVLookupBatch *> *batches;
+@property (nonatomic, strong) NSMutableArray<dispatch_block_t> *waiters;
+@end
+@implementation HVQueuedLookup
+@end
+
 @interface HVURLProtocol : NSURLProtocol
 @property (nonatomic, strong) NSURLSessionDataTask *innerTask;
+@property (atomic, strong) HVLookupBatch *lookupBatch;
 @property (nonatomic, strong) NSThread *clientThread;
 @property (nonatomic, copy) NSArray<NSString *> *clientModes;
 @property (atomic, assign) BOOL stopped;
@@ -159,14 +176,26 @@ static NSDictionary *HVAdditionalHeadersForTask(NSURLSessionTask *task) {
 
 static NSString *gHVPricingHost = @"api.edge.vinted.com";
 static NSDate *gHVFallbackBlockedUntil;
+static NSUInteger gHVRateLimitStreak;
+static NSUInteger gHVBlockStreak;
 static NSUInteger gHVFallbackConsecutiveFailures;
+static NSUInteger gHVSuccessesSinceThrottle;
+static NSString *gHVBlockedAuthHeader;
 static NSUInteger gHVItemServicesFailures;
 static NSUInteger gHVItemServicesSuccesses;
-static NSMutableDictionary<NSString *, NSDate *> *gHVFallbackTried;   // item id -> when it was looked up
+static NSMutableDictionary<NSString *, NSDate *> *gHVNoPostageUntil;
+static NSMutableDictionary<NSString *, HVQueuedLookup *> *gHVInFlightWaiters;
 static NSLock *gHVFallbackLock;
 static NSUInteger gHVInFlight;
-static NSMutableArray *gHVQueue;
-static const NSUInteger kHVMaxInFlight = 8;
+static BOOL gHVDrainScheduled;
+static NSMutableArray<HVQueuedLookup *> *gHVQueue;
+static const NSUInteger kHVDefaultMaxInFlight = 4;
+static const NSUInteger kHVThrottledMaxInFlight = 2;
+static const NSTimeInterval kHVBaseSpacing = 0.06;
+static const NSTimeInterval kHVMaxSpacing = 0.45;
+static NSUInteger gHVMaxInFlight = 4;
+static NSTimeInterval gHVMinSpacing = 0.06;
+static NSDate *gHVLastLaunch;
 static const NSUInteger kHVMaxLookupsPerResponse = 150;
 static const double kHVLookupBudget = 6.0;   // seconds a response waits for postage
 
@@ -212,9 +241,15 @@ void HVClearPostageCache(void) {
     HVFallbackSetup();
     [[HVRewriter shared] clearShippingCache];
     [gHVFallbackLock lock];
-    [gHVFallbackTried removeAllObjects];
+    [gHVNoPostageUntil removeAllObjects];
     gHVFallbackBlockedUntil = nil;
+    gHVRateLimitStreak = 0;
+    gHVBlockStreak = 0;
     gHVFallbackConsecutiveFailures = 0;
+    gHVSuccessesSinceThrottle = 0;
+    gHVMaxInFlight = kHVDefaultMaxInFlight;
+    gHVMinSpacing = kHVBaseSpacing;
+    gHVBlockedAuthHeader = nil;
     gHVItemServicesFailures = 0;
     gHVItemServicesSuccesses = 0;
     [gHVFallbackLock unlock];
@@ -224,45 +259,104 @@ void HVClearPostageCache(void) {
 static void HVFallbackSetup(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        gHVFallbackTried = [NSMutableDictionary new];
+        gHVNoPostageUntil = [NSMutableDictionary new];
+        gHVInFlightWaiters = [NSMutableDictionary new];
         gHVFallbackLock = [NSLock new];
         gHVQueue = [NSMutableArray new];
     });
 }
 
-static BOOL HVFallbackAllowed(void) {
+static BOOL HVFallbackAllowedForRequest(NSURLRequest *request) {
     HVFallbackSetup();
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedNoLookup"]) return NO;
+    NSString *auth = [request valueForHTTPHeaderField:@"Authorization"];
     [gHVFallbackLock lock];
+    if (gHVBlockedAuthHeader.length && auth.length && ![auth isEqualToString:gHVBlockedAuthHeader]) {
+        gHVFallbackBlockedUntil = nil;
+        gHVBlockStreak = 0;
+        gHVBlockedAuthHeader = nil;
+    }
     BOOL ok = !(gHVFallbackBlockedUntil && gHVFallbackBlockedUntil.timeIntervalSinceNow > 0);
     [gHVFallbackLock unlock];
     return ok;
 }
 
-typedef void (^HVSlotWork)(void (^finished)(void));
-static void HVSlotFinished(void);
+static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done)(void));
+static void HVDrainQueue(void);
 
-static void HVRunSlot(HVSlotWork work) {
-    work(^{ HVSlotFinished(); });
+static BOOL HVHasActiveBatch(HVQueuedLookup *q) {
+    for (HVLookupBatch *b in q.batches) {
+        if (!b.cancelled) return YES;
+    }
+    return NO;
 }
 
-static void HVSlotFinished(void) {
-    HVSlotWork next = nil;
+static void HVCompleteQueuedLookup(HVQueuedLookup *q) {
+    NSArray<dispatch_block_t> *waiters = nil;
     [gHVFallbackLock lock];
-    if (gHVQueue.count) { next = gHVQueue.firstObject; [gHVQueue removeObjectAtIndex:0]; }
-    else if (gHVInFlight) gHVInFlight--;
+    if (gHVInFlightWaiters[q.itemId] == q) [gHVInFlightWaiters removeObjectForKey:q.itemId];
+    waiters = [q.waiters copy];
+    [q.waiters removeAllObjects];
     [gHVFallbackLock unlock];
-    if (next) HVRunSlot(next);
+    for (dispatch_block_t w in waiters) w();
 }
 
-/// Runs at most kHVMaxInFlight lookups at once; `work` must call the block it is given when done.
-static void HVLimited(HVSlotWork work) {
+/// Drains queued lookups up to gHVMaxInFlight, spaced by gHVMinSpacing.
+/// Drops entries whose waiting batches all timed out or were cancelled, or while backed off.
+static void HVDrainQueue(void) {
+    HVFallbackSetup();
+    NSMutableArray<HVQueuedLookup *> *toRun = [NSMutableArray new];
+    NSMutableArray<HVQueuedLookup *> *toDrop = [NSMutableArray new];
+    NSTimeInterval delay = 0;
+
     [gHVFallbackLock lock];
-    BOOL runNow = gHVInFlight < kHVMaxInFlight;
-    if (runNow) gHVInFlight++;
-    else [gHVQueue addObject:[work copy]];
+    BOOL allowed = ![[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedNoLookup"] &&
+                   !(gHVFallbackBlockedUntil && gHVFallbackBlockedUntil.timeIntervalSinceNow > 0);
+    while (gHVQueue.count) {
+        HVQueuedLookup *head = gHVQueue.firstObject;
+        if (!allowed || !HVHasActiveBatch(head)) {
+            [gHVQueue removeObjectAtIndex:0];
+            [toDrop addObject:head];
+            continue;
+        }
+        if (gHVInFlight >= gHVMaxInFlight) break;
+        NSTimeInterval sinceLast = gHVLastLaunch ? -gHVLastLaunch.timeIntervalSinceNow : gHVMinSpacing;
+        if (sinceLast < gHVMinSpacing) {
+            delay = gHVMinSpacing - sinceLast;
+            break;
+        }
+        [gHVQueue removeObjectAtIndex:0];
+        gHVInFlight++;
+        gHVLastLaunch = [NSDate date];
+        [toRun addObject:head];
+        if (gHVQueue.count && gHVInFlight < gHVMaxInFlight && gHVMinSpacing > 0) {
+            delay = gHVMinSpacing;
+            break;
+        }
+    }
+    BOOL scheduleTimer = delay > 0 && !gHVDrainScheduled && gHVQueue.count > 0;
+    if (scheduleTimer) gHVDrainScheduled = YES;
     [gHVFallbackLock unlock];
-    if (runNow) HVRunSlot(work);
+
+    for (HVQueuedLookup *q in toDrop) HVCompleteQueuedLookup(q);
+    if (scheduleTimer) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [gHVFallbackLock lock];
+            gHVDrainScheduled = NO;
+            [gHVFallbackLock unlock];
+            HVDrainQueue();
+        });
+    }
+    for (HVQueuedLookup *q in toRun) {
+        HVLookupItem(q.item, q.original, ^{
+            HVCompleteQueuedLookup(q);
+            [gHVFallbackLock lock];
+            if (gHVInFlight) gHVInFlight--;
+            [gHVFallbackLock unlock];
+            HVDrainQueue();
+        });
+    }
 }
 
 static NSMutableURLRequest *HVPricingBaseRequest(NSURLRequest *original, NSString *path) {
@@ -312,33 +406,51 @@ static NSURLRequest *HVOrderServicesRequest(NSURLRequest *original, NSDictionary
 typedef NS_ENUM(NSInteger, HVLookupResult) {
     HVLookupFound,         // 2xx with postage
     HVLookupNoPostage,     // 2xx without postage: the service works, the item has none
-    HVLookupFailed,        // the server answered with an error status
-    HVLookupBlocked,       // 401 / 403 / 429
+    HVLookupFailed,        // other non-2xx HTTP status
+    HVLookupRateLimited,   // 429 Too Many Requests
+    HVLookupAuthFailed,    // 401 Unauthorized
+    HVLookupForbidden,     // 403 Forbidden
     HVLookupNetworkError,  // no answer (offline, timeout ...): says nothing about the endpoint
     HVLookupNotAttempted,  // no request could be made (no order value for the POST)
 };
 
+static NSTimeInterval HVRetryAfterSeconds(NSHTTPURLResponse *http) {
+    NSString *raw = [http valueForHTTPHeaderField:@"Retry-After"];
+    if (!raw.length) return 0;
+    NSScanner *sc = [NSScanner scannerWithString:raw];
+    double secs = 0;
+    if ([sc scanDouble:&secs] && sc.isAtEnd && secs > 0) return MIN(60.0, MAX(2.0, secs));
+    return 0;
+}
+
 /// One HTTP lookup; reports the outcome through `done`.
-static void HVLookupOnce(NSURLRequest *request, NSString *label, NSString *itemId, void (^done)(HVLookupResult)) {
+static void HVLookupOnce(NSURLRequest *request, NSString *label, NSString *itemId,
+                         void (^done)(HVLookupResult, NSTimeInterval)) {
     HVDiagIncrement([label stringByAppendingString:@"Requests"]);
     [[[HVURLProtocol fallbackSession] dataTaskWithRequest:request
                                         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        NSInteger status = http ? http.statusCode : 0;
         if (error) {
             HVDiagCount([label stringByAppendingString:@"Errors"], error.localizedDescription ?: @"error");
-            done(HVLookupNetworkError);
+            done(HVLookupNetworkError, 0);
             return;
         }
         HVDiagCount([label stringByAppendingString:@"HTTP"], [NSString stringWithFormat:@"%ld", (long)status]);
         NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
-        if (status == 401 || status == 403 || status == 429) {
+        if (status == 429) {
+            HVDiagSetSample([NSString stringWithFormat:@"%@ response (429)", label], text ?: @"");
+            done(HVLookupRateLimited, HVRetryAfterSeconds(http));
+            return;
+        }
+        if (status == 401 || status == 403) {
             HVDiagSetSample([NSString stringWithFormat:@"%@ response (%ld)", label, (long)status], text ?: @"");
-            done(HVLookupBlocked);
+            done(status == 401 ? HVLookupAuthFailed : HVLookupForbidden, 0);
             return;
         }
         if (status < 200 || status >= 300) {
             HVDiagSetSample([NSString stringWithFormat:@"%@ response (%ld)", label, (long)status], text ?: @"");
-            done(HVLookupFailed);
+            done(HVLookupFailed, 0);
             return;
         }
         id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
@@ -346,29 +458,82 @@ static void HVLookupOnce(NSURLRequest *request, NSString *label, NSString *itemI
                         json ? [HVRewriter skeletonOfJSON:json maxLength:4000] : (text ?: @""));
         BOOL found = json && [[HVRewriter shared] rememberPricingResponse:json forItem:itemId];
         HVDiagIncrement([label stringByAppendingString:(found ? @"WithPostage" : @"WithoutPostage")]);
-        done(found ? HVLookupFound : HVLookupNoPostage);
+        done(found ? HVLookupFound : HVLookupNoPostage, 0);
     }] resume];
 }
 
 /// Item-page call first; the order/services POST when that one is not usable.
 static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done)(void)) {
     NSString *itemId = item[@"id"];
-    void (^record)(HVLookupResult) = ^(HVLookupResult r) {
+    void (^record)(HVLookupResult, NSTimeInterval) = ^(HVLookupResult r, NSTimeInterval retryAfter) {
+        BOOL countedRateLimit = NO;
         [gHVFallbackLock lock];
-        if (r == HVLookupBlocked) gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:120]; // back off 2 min
-        // No usable answer: let a later page load try this item again.
-        if (r != HVLookupFound && r != HVLookupNoPostage) [gHVFallbackTried removeObjectForKey:itemId];
-        // Only error answers from the server count towards giving up. An item without
-        // postage is a valid answer, and a lost connection says nothing about the service.
-        if (r == HVLookupFound) gHVFallbackConsecutiveFailures = 0;
-        else if (r == HVLookupFailed || r == HVLookupBlocked) gHVFallbackConsecutiveFailures++;
-        if (gHVFallbackConsecutiveFailures >= 12) gHVFallbackBlockedUntil = [NSDate distantFuture];  // give up this run
+        BOOL alreadyBlocked = gHVFallbackBlockedUntil && gHVFallbackBlockedUntil.timeIntervalSinceNow > 0;
+        if (r == HVLookupFound || r == HVLookupNoPostage) {
+            if (r == HVLookupNoPostage) gHVNoPostageUntil[itemId] = [NSDate date];
+            gHVFallbackConsecutiveFailures = 0;
+            gHVRateLimitStreak = 0;
+            gHVBlockStreak = 0;
+            gHVBlockedAuthHeader = nil;
+            gHVSuccessesSinceThrottle++;
+            if (gHVSuccessesSinceThrottle >= 20) {
+                gHVSuccessesSinceThrottle = 0;
+                if (gHVMaxInFlight < kHVDefaultMaxInFlight) gHVMaxInFlight++;
+                if (gHVMinSpacing > kHVBaseSpacing) gHVMinSpacing = MAX(kHVBaseSpacing, gHVMinSpacing * 0.7);
+            }
+        } else if (r == HVLookupRateLimited) {
+            // Rate limits are short sliding windows: back off briefly and slow down instead of locking out.
+            if (!alreadyBlocked) {
+                gHVRateLimitStreak++;
+                NSUInteger shift = MIN(gHVRateLimitStreak - 1, (NSUInteger)4);
+                NSTimeInterval backoff = MIN(60.0, 5.0 * (double)(1U << shift));
+                if (retryAfter > backoff) backoff = retryAfter;
+                gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:backoff];
+                gHVMaxInFlight = kHVThrottledMaxInFlight;
+                gHVMinSpacing = MIN(kHVMaxSpacing, gHVMinSpacing < 0.15 ? 0.18 : gHVMinSpacing * 1.5);
+                gHVSuccessesSinceThrottle = 0;
+                countedRateLimit = YES;
+            } else if (retryAfter > 0) {
+                NSDate *until = [NSDate dateWithTimeIntervalSinceNow:retryAfter];
+                if ([until compare:gHVFallbackBlockedUntil] == NSOrderedDescending) gHVFallbackBlockedUntil = until;
+            }
+        } else if (r == HVLookupAuthFailed) {
+            if (!alreadyBlocked) {
+                gHVBlockStreak++;
+                NSUInteger shift = MIN(gHVBlockStreak - 1, (NSUInteger)3);
+                NSTimeInterval backoff = MIN(60.0, 10.0 * (double)(1U << shift));
+                gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:backoff];
+                gHVBlockedAuthHeader = [original valueForHTTPHeaderField:@"Authorization"];
+            }
+        } else if (r == HVLookupForbidden) {
+            if (!alreadyBlocked) {
+                gHVBlockStreak++;
+                NSUInteger shift = MIN(gHVBlockStreak - 1, (NSUInteger)4);
+                NSTimeInterval backoff = MIN(300.0, 15.0 * (double)(1U << shift));
+                gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:backoff];
+            }
+        } else if (r == HVLookupFailed) {
+            gHVFallbackConsecutiveFailures++;
+            if (gHVFallbackConsecutiveFailures >= 6) {
+                gHVFallbackConsecutiveFailures = 0;
+                if (!alreadyBlocked) {
+                    gHVBlockStreak++;
+                    NSUInteger shift = MIN(gHVBlockStreak - 1, (NSUInteger)3);
+                    NSTimeInterval backoff = MIN(300.0, 30.0 * (double)(1U << shift));
+                    gHVFallbackBlockedUntil = [NSDate dateWithTimeIntervalSinceNow:backoff];
+                }
+            }
+        }
         [gHVFallbackLock unlock];
+        if (countedRateLimit) HVDiagIncrement(@"lookupRateLimitBackoffs");
         done();
     };
     // `unavailable`: what to report when the POST cannot be made for this item.
     void (^orderServices)(HVLookupResult) = ^(HVLookupResult unavailable) {
-        if (!item[@"orderValue"]) { record(unavailable); return; }
+        if (!item[@"orderValue"]) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ record(unavailable, 0); });
+            return;
+        }
         HVLookupOnce(HVOrderServicesRequest(original, item), @"orderServices", itemId, record);
     };
     [gHVFallbackLock lock];
@@ -376,76 +541,103 @@ static void HVLookupItem(NSDictionary *item, NSURLRequest *original, void (^done
     [gHVFallbackLock unlock];
     if (itemServicesBroken) { orderServices(HVLookupNotAttempted); return; }
 
-    HVLookupOnce(HVItemServicesRequest(original, itemId), @"itemServices", itemId, ^(HVLookupResult r) {
+    HVLookupOnce(HVItemServicesRequest(original, itemId), @"itemServices", itemId,
+                 ^(HVLookupResult r, NSTimeInterval retryAfter) {
         [gHVFallbackLock lock];
         if (r == HVLookupFound || r == HVLookupNoPostage) gHVItemServicesSuccesses++;
         else if (r == HVLookupFailed) gHVItemServicesFailures++;   // an HTTP error answer, not a lost connection
         [gHVFallbackLock unlock];
         if (r == HVLookupFailed) orderServices(HVLookupFailed);
-        else record(r);
+        else record(r, retryAfter);
     });
 }
 
 /// Looks up postage for `items` (at most kHVMaxLookupsPerResponse), then calls `done`
 /// exactly once (after all lookups or after kHVLookupBudget, whichever is first).
-/// Lookups still running at that point finish in the background and fill the cache.
-static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *original, void (^done)(void)) {
+/// Unstarted items for a timed-out or cancelled batch are dropped so newer pages aren't starved.
+static void HVFetchShipping(NSArray<NSDictionary *> *items, NSURLRequest *original, HVLookupBatch *batch, void (^done)(void)) {
     HVFallbackSetup();
-    NSMutableArray *todo = [NSMutableArray new];
-    // A lookup is good for as long as the postage it cached: after that the item
-    // shows up as missing again and must be looked up again.
     NSTimeInterval maxAge = [HVRewriter shared].cacheMaxAge;
     NSDate *now = [NSDate date];
+    NSString *auth = [original valueForHTTPHeaderField:@"Authorization"];
+    dispatch_group_t group = dispatch_group_create();
+    NSUInteger waited = 0;
+    NSUInteger queued = 0;
+
     [gHVFallbackLock lock];
-    if (gHVFallbackTried.count > 5000) {
-        for (NSString *key in [gHVFallbackTried allKeys]) {
-            if ([now timeIntervalSinceDate:gHVFallbackTried[key]] >= maxAge) [gHVFallbackTried removeObjectForKey:key];
+    if (gHVBlockedAuthHeader.length && auth.length && ![auth isEqualToString:gHVBlockedAuthHeader]) {
+        gHVFallbackBlockedUntil = nil;
+        gHVBlockStreak = 0;
+        gHVBlockedAuthHeader = nil;
+    }
+    BOOL blocked = [[NSUserDefaults standardUserDefaults] boolForKey:@"HonestVintedNoLookup"] ||
+                   (gHVFallbackBlockedUntil && gHVFallbackBlockedUntil.timeIntervalSinceNow > 0);
+    if (gHVNoPostageUntil.count > 5000) {
+        for (NSString *key in [gHVNoPostageUntil allKeys]) {
+            if ([now timeIntervalSinceDate:gHVNoPostageUntil[key]] >= maxAge) [gHVNoPostageUntil removeObjectForKey:key];
         }
     }
-    for (NSDictionary *item in items) {
-        if (todo.count >= kHVMaxLookupsPerResponse) break;
-        NSDate *tried = gHVFallbackTried[item[@"id"]];
-        if (tried && [now timeIntervalSinceDate:tried] < maxAge) continue;
-        gHVFallbackTried[item[@"id"]] = now;
-        [todo addObject:item];
+    if (!blocked) {
+        for (NSDictionary *item in items) {
+            NSString *itemId = item[@"id"];
+            if (!itemId.length) continue;
+            NSDate *noPostage = gHVNoPostageUntil[itemId];
+            if (noPostage && [now timeIntervalSinceDate:noPostage] < maxAge) continue;
+            HVQueuedLookup *existing = gHVInFlightWaiters[itemId];
+            if (existing) {
+                dispatch_group_enter(group);
+                [existing.batches addObject:batch];
+                [existing.waiters addObject:^{ dispatch_group_leave(group); }];
+                existing.original = original;
+                waited++;
+                continue;
+            }
+            if (queued >= kHVMaxLookupsPerResponse) break;
+            dispatch_group_enter(group);
+            HVQueuedLookup *q = [HVQueuedLookup new];
+            q.itemId = itemId;
+            q.item = item;
+            q.original = original;
+            q.batches = [NSMutableArray arrayWithObject:batch];
+            q.waiters = [NSMutableArray arrayWithObject:^{ dispatch_group_leave(group); }];
+            gHVInFlightWaiters[itemId] = q;
+            [gHVQueue addObject:q];
+            queued++;
+            waited++;
+        }
     }
     [gHVFallbackLock unlock];
-    if (!todo.count) { done(); return; }
 
-    dispatch_group_t group = dispatch_group_create();
+    if (!waited) {
+        if (blocked) HVDiagIncrement(@"lookupBlockedSkips");
+        done();
+        return;
+    }
+
     NSLock *onceLock = [NSLock new];
     __block BOOL finished = NO;
-    void (^finishOnce)(void) = ^{
+    void (^finishOnce)(BOOL) = ^(BOOL timedOut) {
         [onceLock lock];
         BOOL first = !finished;
         finished = YES;
         [onceLock unlock];
-        if (first) done();
+        if (!first) return;
+        if (timedOut) {
+            HVDiagIncrement(@"lookupBudgetTimeouts");
+            batch.cancelled = YES;
+            HVDrainQueue();
+        }
+        done();
     };
-    for (NSDictionary *item in todo) {
-        dispatch_group_enter(group);
-        HVLimited(^(void (^slotDone)(void)) {
-            if (!HVFallbackAllowed()) {
-                [gHVFallbackLock lock];
-                [gHVFallbackTried removeObjectForKey:item[@"id"]]; // not attempted: try again later
-                [gHVFallbackLock unlock];
-                slotDone();
-                dispatch_group_leave(group);
-                return;
-            }
-            HVLookupItem(item, original, ^{
-                slotDone();
-                dispatch_group_leave(group);
-            });
-        });
-    }
-    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), finishOnce);
+    dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ finishOnce(NO); });
     dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ HVSaveShippingCacheSoon(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kHVLookupBudget * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), finishOnce);
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ finishOnce(YES); });
+    HVDrainQueue();
 }
 
-/// The app's own item-page pricing call: cache its postage for that item.
+/// The app's own item-page pricing call: cache its postage for that item and
+/// clear any active backoff since the pricing service just answered 2xx.
 static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
     NSArray<NSString *> *parts = http.URL.pathComponents;   // "/", "pricing", "public", "api", "v1", "items", id, "services"
     NSUInteger i = [parts indexOfObject:@"items"];
@@ -454,6 +646,11 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
     HVFallbackSetup();
     [gHVFallbackLock lock];
     gHVPricingHost = http.URL.host ?: gHVPricingHost;
+    gHVFallbackBlockedUntil = nil;
+    gHVRateLimitStreak = 0;
+    gHVBlockStreak = 0;
+    gHVFallbackConsecutiveFailures = 0;
+    gHVBlockedAuthHeader = nil;
     [gHVFallbackLock unlock];
     HVDiagSetSample(@"app pricing call (2xx)", [HVRewriter skeletonOfJSON:root maxLength:4000]);
     BOOL found = [[HVRewriter shared] rememberPricingResponse:root forItem:parts[i + 1]];
@@ -571,11 +768,26 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
         };
 
         NSArray *missing = rewriteOn ? [rw listingsMissingShippingIn:root] : @[];
-        if (missing.count && HVFallbackAllowed()) {
-            HVFetchShipping(missing, sent, ^{
+        if (missing.count && HVFallbackAllowedForRequest(sent)) {
+            HVLookupBatch *batch = [HVLookupBatch new];
+            strongSelf.lookupBatch = batch;
+            if (strongSelf.stopped) {
+                batch.cancelled = YES;
+                strongSelf.lookupBatch = nil;
+                strongSelf = nil;
+                return;
+            }
+            HVFetchShipping(missing, sent, batch, ^{
+                if (strongSelf.stopped) {
+                    strongSelf.lookupBatch = nil;
+                    strongSelf = nil;
+                    return;
+                }
+                strongSelf.lookupBatch = nil;
                 rewriteAndFinish([NSString stringWithFormat:@"lookup %lu · ", (unsigned long)missing.count]);
             });
         } else {
+            if (missing.count) HVDiagIncrement(@"lookupBlockedSkips");
             rewriteAndFinish(nil);
         }
     }];
@@ -614,6 +826,12 @@ static void HVLearnFromAppPricingCall(NSHTTPURLResponse *http, id root) {
 
 - (void)stopLoading {
     self.stopped = YES;
+    HVLookupBatch *batch = self.lookupBatch;
+    if (batch) {
+        batch.cancelled = YES;
+        self.lookupBatch = nil;
+        HVDrainQueue();
+    }
     [self.innerTask cancel];
     self.innerTask = nil;
 }
