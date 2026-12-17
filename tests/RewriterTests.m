@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import "../src/HVRewriter.h"
+#import "../src/HVQRCache.h"
 #import "../src/HVBlocker.h"
 
 static int gFailures = 0;
@@ -490,6 +491,254 @@ static void TestPriceOnlyOnPricingOnlyHomepageCard(void) {
     rw.keepItemPrice = NO;
 }
 
+static NSData *SamplePNGData(void) {
+    static const uint8_t bytes[] = {
+        0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01
+    };
+    return [NSData dataWithBytes:bytes length:sizeof(bytes)];
+}
+
+static NSString *ISO8601Offset(NSTimeInterval offset) {
+    NSISO8601DateFormatter *fmt = [NSISO8601DateFormatter new];
+    fmt.formatOptions = NSISO8601DateFormatWithInternetDateTime;
+    return [fmt stringFromDate:[NSDate dateWithTimeIntervalSinceNow:offset]];
+}
+
+static void TestQRCacheURLMatching(void) {
+    CHECK([HVQRCache shared] == [HVQRCache shared], "HVQRCache shared is singleton");
+    CHECK([[HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/12345/shipment/digital_label"]]
+           isEqualToString:@"digital_label:12345"], "digital_label matched on co.uk");
+    CHECK([[HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://www.vinted.fr/api/v2/transactions/tx-99/shipment/parcel_collection_code/"]]
+           isEqualToString:@"parcel_collection_code:tx-99"], "parcel_collection_code matched with trailing slash");
+    CHECK([[HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://api.edge.vinted.com/transactions/888/shipment/pdf_label?foo=bar"]]
+           isEqualToString:@"pdf_label:888"], "pdf_label matched on edge host with query");
+    CHECK([[HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/777/shipment/parcel_collection_code_pdf"]]
+           isEqualToString:@"parcel_collection_code_pdf:777"], "parcel_collection_code_pdf matched");
+
+    CHECK([HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/123/shipment/label_url"]] == nil,
+          "label_url rejected");
+    CHECK([HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/123/shipment/mark_as_shipped"]] == nil,
+          "mark_as_shipped rejected");
+    CHECK([HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/123/shipment/digital_label/extra"]] == nil,
+          "extra path segment rejected");
+    CHECK([HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://images1.vinted.net/transactions/123/shipment/digital_label"]] == nil,
+          "images1.vinted.net rejected");
+    CHECK([HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://marketplace-web-assets.vinted.com/transactions/123/shipment/digital_label"]] == nil,
+          "assets host rejected");
+    CHECK([HVQRCache apiCacheKeyForURL:[NSURL URLWithString:@"https://example.com/api/v2/transactions/123/shipment/digital_label"]] == nil,
+          "non-vinted host rejected");
+}
+
+static void TestQRCacheDigitalLabelAndImage(void) {
+    HVQRCache *cache = [HVQRCache new];
+    NSURL *apiURL = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/1001/shipment/digital_label"];
+    NSURL *qrImgURL = [NSURL URLWithString:@"https://images1.vinted.net/t/qr/1001.png?sig=abc"];
+    NSURL *iconURL = [NSURL URLWithString:@"https://marketplace-web-assets.vinted.com/icons/evri.png"];
+
+    NSString *futureJSON = [NSString stringWithFormat:
+        @"{\"digital_label\":{\"digital_label_title\":\"Drop off\",\"image_url\":\"%@\",\"label_icon\":\"%@\","
+         "\"code\":\"EV123\",\"expiration_date\":\"%@\"}}",
+        qrImgURL.absoluteString, iconURL.absoluteString, ISO8601Offset(3600 * 24)];
+    NSData *apiData = [futureJSON dataUsingEncoding:NSUTF8StringEncoding];
+
+    CHECK([cache storeAPIResponseData:apiData statusCode:200 contentType:@"application/json; charset=utf-8" forURL:apiURL],
+          "digital_label stored");
+    CHECK([cache isTrackedImageURL:qrImgURL], "qr image_url tracked");
+    CHECK([cache isTrackedImageURL:iconURL], "label_icon tracked");
+
+    // Reject non-image payloads or non-2xx.
+    NSData *htmlErr = [@"<html><body>403 Forbidden</body></html>" dataUsingEncoding:NSUTF8StringEncoding];
+    CHECK(![cache storeImageData:htmlErr statusCode:200 contentType:@"text/html" forURL:qrImgURL], "html error rejected");
+    CHECK(![cache storeImageData:SamplePNGData() statusCode:403 contentType:@"image/png" forURL:qrImgURL], "403 rejected");
+
+    CHECK([cache storeImageData:SamplePNGData() statusCode:200 contentType:nil forURL:qrImgURL],
+          "PNG image stored with inferred contentType");
+    CHECK([cache storeImageData:SamplePNGData() statusCode:200 contentType:@"image/png" forURL:iconURL],
+          "label icon stored");
+
+    HVQRCachedResponse *apiHit = [cache cachedAPIResponseForURL:apiURL];
+    CHECK(apiHit != nil && [apiHit.data isEqualToData:apiData] && apiHit.statusCode == 200, "digital_label hit");
+    CHECK([apiHit.contentType isEqualToString:@"application/json; charset=utf-8"], "digital_label contentType kept");
+
+    HVQRCachedResponse *imgHit = [cache cachedImageResponseForURL:qrImgURL];
+    CHECK(imgHit != nil && [imgHit.data isEqualToData:SamplePNGData()] && imgHit.statusCode == 200, "qr image hit");
+    CHECK([imgHit.contentType isEqualToString:@"image/png"], "inferred image contentType = %s", imgHit.contentType.UTF8String);
+
+    // Already-expired expiration_date is not cached.
+    NSURL *expiredURL = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/1002/shipment/digital_label"];
+    NSString *expiredJSON = [NSString stringWithFormat:
+        @"{\"digital_label\":{\"image_url\":\"https://images1.vinted.net/t/qr/1002.png\",\"expiration_date\":\"%@\"}}",
+        ISO8601Offset(-120)];
+    CHECK(![cache storeAPIResponseData:[expiredJSON dataUsingEncoding:NSUTF8StringEncoding]
+                             statusCode:200 contentType:@"application/json" forURL:expiredURL],
+          "already-expired digital_label not cached");
+    CHECK([cache cachedAPIResponseForURL:expiredURL] == nil, "expired digital_label absent");
+}
+
+static void TestQRCacheCollectionCodeAndPDF(void) {
+    HVQRCache *cache = [HVQRCache new];
+    NSURL *pccURL = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/2001/shipment/parcel_collection_code"];
+    NSURL *pccImgURL = [NSURL URLWithString:@"https://images1.vinted.net/pickup/2001.png?token=xyz"];
+    NSURL *pccPDFURL = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/2001/shipment/parcel_collection_code_pdf"];
+    NSURL *dlPDFURL = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/2001/shipment/pdf_label"];
+
+    NSData *pccData = [[NSString stringWithFormat:
+        @"{\"parcel_collection_code\":{\"image_url\":\"%@\",\"code\":\"987654\"}}", pccImgURL.absoluteString]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *pdfData = [@"{\"file\":{\"filename\":\"code\",\"extension\":\"pdf\",\"data\":\"JVBERi0xLjQ=\"}}"
+                       dataUsingEncoding:NSUTF8StringEncoding];
+
+    CHECK([cache storeAPIResponseData:pccData statusCode:200 contentType:@"application/json" forURL:pccURL],
+          "parcel_collection_code stored");
+    CHECK([cache isTrackedImageURL:pccImgURL], "parcel_collection_code image tracked");
+    CHECK([cache storeImageData:SamplePNGData() statusCode:200 contentType:@"image/png" forURL:pccImgURL],
+          "pickup QR image stored");
+    CHECK([cache storeAPIResponseData:pdfData statusCode:200 contentType:@"application/json" forURL:pccPDFURL],
+          "parcel_collection_code_pdf stored");
+    CHECK([cache storeAPIResponseData:pdfData statusCode:200 contentType:@"application/json" forURL:dlPDFURL],
+          "pdf_label stored");
+
+    CHECK([cache cachedAPIResponseForURL:pccURL] != nil, "parcel_collection_code hit");
+    CHECK([cache cachedImageResponseForURL:pccImgURL] != nil, "pickup QR image hit");
+    CHECK([cache cachedAPIResponseForURL:pccPDFURL] != nil, "parcel_collection_code_pdf hit");
+    CHECK([cache cachedAPIResponseForURL:dlPDFURL] != nil, "pdf_label hit");
+
+    // Reject malformed responses missing expected wrapper fields.
+    CHECK(![cache storeAPIResponseData:[@"{\"ok\":true}" dataUsingEncoding:NSUTF8StringEncoding]
+                             statusCode:200 contentType:@"application/json" forURL:pccURL],
+          "missing parcel_collection_code rejected");
+    CHECK(![cache storeAPIResponseData:[@"{\"digital_label\":{}}" dataUsingEncoding:NSUTF8StringEncoding]
+                             statusCode:200 contentType:@"application/json"
+                                 forURL:[NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/2002/shipment/digital_label"]],
+          "empty digital_label rejected");
+    CHECK(![cache storeAPIResponseData:[@"{\"file\":{}}" dataUsingEncoding:NSUTF8StringEncoding]
+                             statusCode:200 contentType:@"application/json" forURL:dlPDFURL],
+          "empty file wrapper rejected");
+}
+
+static void TestQRCacheGraceWindowAndSelfHeal(void) {
+    HVQRCache *cache = [HVQRCache new];
+    NSURL *pccURL = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/3001/shipment/parcel_collection_code"];
+    NSURL *imgURL = [NSURL URLWithString:@"https://images1.vinted.net/pickup/3001.png?exp=1"];
+    NSData *pccData = [[NSString stringWithFormat:
+        @"{\"parcel_collection_code\":{\"image_url\":\"%@\"}}", imgURL.absoluteString]
+        dataUsingEncoding:NSUTF8StringEncoding];
+
+    CHECK([cache storeAPIResponseData:pccData statusCode:200 contentType:@"application/json" forURL:pccURL], "stored");
+    // Image has not been cached yet: hits within grace window (120s), misses once past grace window (0s).
+    CHECK([cache cachedAPIResponseForURL:pccURL] != nil, "hits within imageGraceAge before image stored");
+    cache.imageGraceAge = 0;
+    CHECK([cache cachedAPIResponseForURL:pccURL] == nil, "misses past imageGraceAge when HTTP image not cached");
+
+    // Once image bytes are cached, hits even with imageGraceAge = 0.
+    CHECK([cache storeImageData:SamplePNGData() statusCode:200 contentType:@"image/png" forURL:imgURL], "image stored");
+    CHECK([cache cachedAPIResponseForURL:pccURL] != nil, "hits past grace once image is cached");
+
+    // data: URI image_url is not tracked as HTTP and hits with imageGraceAge = 0.
+    NSURL *dataURLAPI = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/3002/shipment/parcel_collection_code"];
+    NSURL *dataImgURI = [NSURL URLWithString:@"data:image/png;base64,iVBORw0KGgo="];
+    NSData *dataURIPayload = [[NSString stringWithFormat:
+        @"{\"parcel_collection_code\":{\"image_url\":\"%@\"}}", dataImgURI.absoluteString]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    CHECK([cache storeAPIResponseData:dataURIPayload statusCode:200 contentType:@"application/json" forURL:dataURLAPI],
+          "data URI payload stored");
+    CHECK(![cache isTrackedImageURL:dataImgURI], "data URI is not tracked as HTTP image");
+    CHECK([cache cachedAPIResponseForURL:dataURLAPI] != nil, "data URI payload hits with imageGraceAge = 0");
+
+    // 4xx on tracked image URL self-heals by evicting parent API entry (5xx does not).
+    [cache handleImageFetchFailureForURL:imgURL statusCode:500];
+    CHECK([cache cachedAPIResponseForURL:pccURL] != nil, "500 image error does not evict");
+    [cache handleImageFetchFailureForURL:imgURL statusCode:403];
+    CHECK([cache cachedAPIResponseForURL:pccURL] == nil, "403 image error evicts parent API entry");
+    CHECK([cache cachedImageResponseForURL:imgURL] == nil, "403 image error evicts image entry");
+}
+
+static void TestQRCacheMutationInvalidation(void) {
+    HVQRCache *cache = [HVQRCache new];
+    NSURL *dl101 = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/101/shipment/digital_label"];
+    NSURL *img101 = [NSURL URLWithString:@"https://images1.vinted.net/qr/101.png"];
+    NSURL *dl202 = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/202/shipment/digital_label"];
+    NSURL *pcc202 = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/202/shipment/parcel_collection_code"];
+    NSURL *img202 = [NSURL URLWithString:@"https://images1.vinted.net/qr/202.png"];
+
+    [cache storeAPIResponseData:[[NSString stringWithFormat:@"{\"digital_label\":{\"image_url\":\"%@\"}}", img101.absoluteString]
+                                 dataUsingEncoding:NSUTF8StringEncoding]
+                     statusCode:200 contentType:@"application/json" forURL:dl101];
+    [cache storeImageData:SamplePNGData() statusCode:200 contentType:@"image/png" forURL:img101];
+
+    [cache storeAPIResponseData:[[NSString stringWithFormat:@"{\"digital_label\":{\"image_url\":\"%@\"}}", img202.absoluteString]
+                                 dataUsingEncoding:NSUTF8StringEncoding]
+                     statusCode:200 contentType:@"application/json" forURL:dl202];
+    [cache storeAPIResponseData:[@"{\"parcel_collection_code\":{\"code\":\"PC202\"}}" dataUsingEncoding:NSUTF8StringEncoding]
+                     statusCode:200 contentType:@"application/json" forURL:pcc202];
+    [cache storeImageData:SamplePNGData() statusCode:200 contentType:@"image/png" forURL:img202];
+
+    // POST mark_as_shipped on tx 101 evicts tx 101 only.
+    NSMutableURLRequest *ship101 = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/101/shipment/mark_as_shipped"]];
+    ship101.HTTPMethod = @"POST";
+    [cache invalidateForMutationRequest:ship101];
+    CHECK([cache cachedAPIResponseForURL:dl101] == nil, "POST mark_as_shipped evicts tx 101");
+    CHECK([cache cachedImageResponseForURL:img101] == nil, "POST mark_as_shipped evicts tx 101 image");
+    CHECK([cache cachedAPIResponseForURL:dl202] != nil, "tx 202 digital_label kept");
+
+    // GET on mark_as_shipped does not invalidate.
+    NSMutableURLRequest *get202 = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/202/shipment/mark_as_shipped"]];
+    get202.HTTPMethod = @"GET";
+    [cache invalidateForMutationRequest:get202];
+    CHECK([cache cachedAPIResponseForURL:dl202] != nil, "GET does not invalidate tx 202");
+
+    // POST deadline_extension evicts sending labels (digital_label/pdf_label), keeps buying (parcel_collection_code).
+    NSMutableURLRequest *deadline = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://www.vinted.co.uk/app/v1/shipments/55/deadline_extension"]];
+    deadline.HTTPMethod = @"POST";
+    [cache invalidateForMutationRequest:deadline];
+    CHECK([cache cachedAPIResponseForURL:dl202] == nil, "deadline_extension evicts digital_label");
+    CHECK([cache cachedAPIResponseForURL:pcc202] != nil, "deadline_extension keeps parcel_collection_code");
+
+    // POST logout clears everything.
+    NSMutableURLRequest *logout = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/logout"]];
+    logout.HTTPMethod = @"POST";
+    [cache invalidateForMutationRequest:logout];
+    CHECK([cache cachedAPIResponseForURL:pcc202] == nil, "logout clears remaining entries");
+}
+
+static void TestQRCacheDiskPersistence(void) {
+    NSURL *tmpDir = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+                     URLByAppendingPathComponent:[[NSUUID UUID] UUIDString] isDirectory:YES];
+    [[NSFileManager defaultManager] removeItemAtURL:tmpDir error:nil];
+
+    NSURL *apiURL = [NSURL URLWithString:@"https://www.vinted.co.uk/api/v2/transactions/4001/shipment/digital_label"];
+    NSURL *imgURL = [NSURL URLWithString:@"https://images1.vinted.net/qr/4001.png?sig=persist"];
+    NSData *apiData = [[NSString stringWithFormat:
+        @"{\"digital_label\":{\"image_url\":\"%@\",\"expiration_date\":\"%@\"}}",
+        imgURL.absoluteString, ISO8601Offset(3600 * 24)] dataUsingEncoding:NSUTF8StringEncoding];
+
+    HVQRCache *c1 = [HVQRCache new];
+    [c1 setStorageDirectoryURL:tmpDir];
+    CHECK([c1 storeAPIResponseData:apiData statusCode:200 contentType:@"application/json" forURL:apiURL], "disk api stored");
+    CHECK([c1 storeImageData:SamplePNGData() statusCode:200 contentType:@"image/png" forURL:imgURL], "disk image stored");
+    [c1 flush];
+
+    // Simulate app relaunch with a fresh instance pointing at the same directory.
+    HVQRCache *c2 = [HVQRCache new];
+    [c2 setStorageDirectoryURL:tmpDir];
+    CHECK([c2 isTrackedImageURL:imgURL], "tracked image URL restored on relaunch");
+    HVQRCachedResponse *apiHit = [c2 cachedAPIResponseForURL:apiURL];
+    HVQRCachedResponse *imgHit = [c2 cachedImageResponseForURL:imgURL];
+    CHECK(apiHit != nil && [apiHit.data isEqualToData:apiData], "API payload survives relaunch");
+    CHECK(imgHit != nil && [imgHit.data isEqualToData:SamplePNGData()], "QR image survives relaunch");
+
+    [c2 clearCache];
+    [c2 flush];
+    CHECK(![[NSFileManager defaultManager] fileExistsAtPath:tmpDir.path], "clearCache removes disk directory");
+    [[NSFileManager defaultManager] removeItemAtURL:tmpDir error:nil];
+}
+
 int main(void) {
     @autoreleasepool {
         [HVRewriter shared].keepItemPrice = NO;   // most tests check the total-everywhere layout
@@ -514,6 +763,12 @@ int main(void) {
         TestInclText();
         TestTotalLabelOnlyForRewrittenAmounts();
         TestPriceOnlyOnPricingOnlyHomepageCard();
+        TestQRCacheURLMatching();
+        TestQRCacheDigitalLabelAndImage();
+        TestQRCacheCollectionCodeAndPDF();
+        TestQRCacheGraceWindowAndSelfHeal();
+        TestQRCacheMutationInvalidation();
+        TestQRCacheDiskPersistence();
         printf("%d checks, %d failures\n", gChecks, gFailures);
     }
     return gFailures ? 1 : 0;

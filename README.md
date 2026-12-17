@@ -42,7 +42,7 @@ Unzip the archive to get `HonestVinted.dylib` (arm64, iOS 15.0+, ad-hoc signed, 
 3. In-app menu, sideload fixes, and diagnostics
 
 ## Hold the Home tab for half a second to open the full-screen tweak menu.
-Price and feed changes take effect the next time you pull to refresh. Turning Liquid Glass or "Stay signed in" on or off applies after restarting Vinted. The Diagnostics section lets you show the floating `HV` counter badge in release builds as well as debug builds, copy a plain-text report to the clipboard, or clear the stored postage cache.
+Price and feed changes take effect the next time you pull to refresh. Turning Liquid Glass or "Stay signed in" on or off applies after restarting Vinted. Pickup and drop-off QR codes are cached locally on disk so reopening them loads straight away. The Diagnostics section lets you show the floating `HV` counter badge in release builds as well as debug builds, copy a plain-text report to the clipboard, or clear the stored postage or QR code caches.
 The iCloud crash guard stays active even when price rewriting is turned off. Keychain and app-group redirection stays on by default so you only need to sign in once after installing a re-signed build.
 
 ## Why I built Honest Vinted
@@ -83,7 +83,7 @@ To install on a device:
 | --- | --- |
 | `make dylib` | Default target; builds ad-hoc signed `build/HonestVinted.dylib` (`-DHV_BADGE=0`) |
 | `make dylib-debug` | Builds ad-hoc signed `build/HonestVinted-debug.dylib` (`-DHV_BADGE=1`) |
-| `make test` | Compiles and runs `build/rewriter-tests` on macOS against `HVRewriter.m` and `HVBlocker.m` |
+| `make test` | Compiles and runs `build/rewriter-tests` on macOS against `HVRewriter.m`, `HVQRCache.m`, and `HVBlocker.m` |
 | `make clean` | Removes `build/` |
 
 CI builds both dylib targets on every push and pull request via [.github/workflows/build.yml](.github/workflows/build.yml). Pushing a `v*` tag attaches `build/HonestVinted.dylib` to a GitHub release using the built-in `GITHUB_TOKEN`; no extra repository secrets or environment variables are needed.
@@ -106,6 +106,7 @@ defaults write lt.manodrabuziai.fr HonestVintedDisabled -bool YES
 | `HonestVintedNoLookup` | `BOOL` | `NO` | Turns off on-demand postage lookups; uses inline and cached postage only |
 | `HonestVintedMode` | `NSInteger` | `0` | Rewrite mode: `0` minimal, `1` price only, `2` full |
 | `HonestVintedShowPromoted` | `BOOL` | `NO` | Keeps promoted feed cards and the promoted wardrobes row |
+| `HonestVintedNoQRCache` | `BOOL` | `NO` | Stops caching pickup and drop-off QR code responses and images |
 | `HonestVintedAllowAds` | `BOOL` | `NO` | Allows requests to blocked ad-network hosts |
 | `HonestVintedAllowTrackers` | `BOOL` | `NO` | Allows requests to blocked analytics and tracking hosts |
 | `HonestVintedNoLiquidGlass` | `BOOL` | `NO` | Stops forcing `ios_liquid_glass_design_prod` to `YES` at launch (restart required) |
@@ -129,6 +130,8 @@ defaults write lt.manodrabuziai.fr HonestVintedDisabled -bool YES
 │   ├── Tweak.m                   # Constructor entry point, URLSession hooks, lookup scheduler
 │   ├── HVRewriter.h              # Public interface for JSON rewriting and postage cache
 │   ├── HVRewriter.m              # Card matching, decimal totals, offer handling, promoted filter
+│   ├── HVQRCache.h               # Public interface for pickup/drop-off QR & PDF cache
+│   ├── HVQRCache.m               # Pure-Foundation disk/memory cache and mutation invalidation
 │   ├── HVBlocker.h               # Host-classification declaration
 │   ├── HVBlocker.m               # Ad/tracker suffix lists and allowlist
 │   ├── HVLabels.m                # UILabel setText: / setAttributedText: relabelling
@@ -138,7 +141,7 @@ defaults write lt.manodrabuziai.fr HonestVintedDisabled -bool YES
 │   ├── KeychainFix.m             # App-bundle Mach-O SecItem* rebinding and app-group fallback
 │   └── SideloadFixes.m           # Entitlement check and HVStubCKContainer launch guard
 ├── tests/
-│   └── RewriterTests.m           # 20 macOS unit tests (119 checks) for HVRewriter and HVBlocker
+│   └── RewriterTests.m           # macOS unit tests for HVRewriter, HVQRCache, and HVBlocker
 └── tools/re/                     # 10 stdlib-only Python 3 Mach-O inspection scripts + README
 ```
 

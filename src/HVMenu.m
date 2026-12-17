@@ -16,6 +16,7 @@
 #import "HVDiagnostics.h"
 
 void HVClearPostageCache(void);
+void HVClearQRCache(void);
 
 #pragma mark - Style
 
@@ -151,6 +152,11 @@ static NSArray<HVSection *> *HVBuildSections(void) {
                  "Favourites and members' wardrobes are never touched.",
                 @"HonestVintedShowPromoted", YES, NO),
         ]),
+        HVMakeSection(@"Shipping", nil, @[
+            HVToggle(@"Cache QR codes",
+                @"Saves pickup and drop-off QR codes on your device so reopening them loads straight away, even with poor signal.",
+                @"HonestVintedNoQRCache", YES, NO),
+        ]),
         HVMakeSection(@"Privacy", @"Vinted's own servers and its fraud-protection checks are never blocked.", @[
             HVToggle(@"Block ads",
                 @"Stops ad networks (AppLovin and its partners, Google ads, Rokt) from loading.",
@@ -184,6 +190,12 @@ static NSArray<HVSection *> *HVBuildSections(void) {
                 YES, ^(UIViewController *from) {
                     HVClearPostageCache();
                     HVToast(from, @"Postage cache cleared");
+                }),
+            HVAction(@"Clear QR code cache",
+                @"Forgets saved pickup and drop-off QR codes so they're fetched again.",
+                YES, ^(UIViewController *from) {
+                    HVClearQRCache();
+                    HVToast(from, @"QR code cache cleared");
                 }),
         ]),
     ];

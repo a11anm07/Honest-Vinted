@@ -211,6 +211,7 @@ static NSString *HVDiagSummary(NSDictionary *st) {
          "item lookups %@ (postage %@ / none %@) HTTP %@\n"
          "order lookups %@ (postage %@ / none %@) HTTP %@\n"
          "app pricing calls: postage %@ / none %@\n"
+         "qr cache: api %@/%@ · img %@/%@ · saved %@/%@\n"
          "lookup errors: %@\n"
          "last: %@",
         HV_BUILD, HVModeName(HVCurrentMode()),
@@ -221,6 +222,9 @@ static NSString *HVDiagSummary(NSDictionary *st) {
         c[@"itemServicesRequests"] ?: @0, c[@"itemServicesWithPostage"] ?: @0, c[@"itemServicesWithoutPostage"] ?: @0, itemHTTP,
         c[@"orderServicesRequests"] ?: @0, c[@"orderServicesWithPostage"] ?: @0, c[@"orderServicesWithoutPostage"] ?: @0, orderHTTP,
         c[@"appPricingCallsWithPostage"] ?: @0, c[@"appPricingCallsWithoutPostage"] ?: @0,
+        c[@"qrApiHits"] ?: @0, c[@"qrApiMisses"] ?: @0,
+        c[@"qrImageHits"] ?: @0, c[@"qrImageMisses"] ?: @0,
+        st[@"qrCacheAPIEntries"] ?: @0, st[@"qrCacheImageEntries"] ?: @0,
         HVBucketText(errs), lastHandled ?: @"-"];
 }
 
