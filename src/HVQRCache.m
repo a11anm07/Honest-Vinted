@@ -427,7 +427,7 @@ static NSString * _Nullable HVQRInferImageContentType(NSData *data) {
     NSMutableDictionary<NSString *, HVQRCacheEntry *> *loadedAPI = [NSMutableDictionary new];
     NSMutableDictionary<NSString *, HVQRCacheEntry *> *loadedImages = [NSMutableDictionary new];
     NSMutableSet<NSString *> *referencedFiles = [NSMutableSet new];
-    BOOL needsRewrite = NO;
+    __block BOOL needsRewrite = NO;
 
     if ([saved isKindOfClass:[NSDictionary class]]) {
         NSDictionary *apiRaw = [saved[@"api"] isKindOfClass:[NSDictionary class]] ? saved[@"api"] : @{};
